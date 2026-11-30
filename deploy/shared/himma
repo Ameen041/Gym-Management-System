@@ -4,6 +4,14 @@ set -euo pipefail
 # shellcheck source=deploy/shared/lib.sh
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 
+# this SSH session's server address and port, for the copy commands shown to the person
+ssh_ip="$(echo "${SSH_CONNECTION:-- - SERVER-IP 65002}" | awk '{ print $3 }')"
+ssh_port="$(echo "${SSH_CONNECTION:-- - SERVER-IP 65002}" | awk '{ print $4 }')"
+
+# The lines of .env that move with the site: the app key (nobody is signed out, links stay valid) and the
+# admin account the installer keeps (so it doesn't make a second one)
+MOVED_SETTINGS='^(APP_KEY|ADMIN_EMAIL|ADMIN_PASSWORD)='
+
 case "${1:-help}" in
   update)
     # newest version from GitHub, then the same steps as the install (settings and data are kept)
@@ -15,12 +23,98 @@ case "${1:-help}" in
     # shellcheck disable=SC2012 # backup names are plain (himma-date-time.json.gz)
     latest="$(ls -t "$APP/storage/app/backups" | head -1)"
     echo
-    # this SSH session's server address and port
-    ssh_ip="$(echo "${SSH_CONNECTION:-- - SERVER-IP 65002}" | awk '{ print $3 }')"
-    ssh_port="$(echo "${SSH_CONNECTION:-- - SERVER-IP 65002}" | awk '{ print $4 }')"
     echo "To copy it to your computer, run this in PowerShell on the computer:"
     echo "  scp -P $ssh_port $USER@$ssh_ip:$APP/storage/app/backups/$latest ."
     echo "(or download it from Admin -> System on the site)"
+    ;;
+  export)
+    # Everything the site holds, in one file, to move it to another hosting (himma import there): the data,
+    # the files people sent (photos, receipts), the exercise pictures and videos, and the app key.
+    name="$(artisan app:backup | sed -n 's|.*storage/app/backups/||p')"
+    if [ -z "$name" ] || [ ! -f "$APP/storage/app/backups/$name" ]; then die "The backup of the data failed (himma logs)."; fi
+    stage="$(mktemp -d)"
+    trap 'rm -rf "$stage"' EXIT
+    mkdir "$stage/himma-export"
+    cp "$APP/storage/app/backups/$name" "$stage/himma-export/data.json.gz"
+    grep -E "$MOVED_SETTINGS" "$APP/.env" > "$stage/himma-export/settings" || true
+    files=()
+    for f in storage/app public/uploads; do
+      if [ -d "$APP/$f" ]; then files+=("$f"); fi
+    done
+    out="$HOME/himma-export-$(date +%Y%m%d-%H%M).tar.gz"
+    # the file holds everyone's data: only this account can read it
+    (umask 077 && tar -czf "$out" -C "$stage" himma-export --exclude=storage/app/backups -C "$APP" "${files[@]}")
+    say "Everything is in $out ($(du -h "$out" | cut -f1))"
+    cat <<EOF
+
+  1) Copy it to your computer (PowerShell on the computer):
+       scp -P $ssh_port $USER@$ssh_ip:$(basename "$out") .
+
+  2) Then from the computer to the new hosting (its SSH address, port and user from hPanel):
+       scp -P PORT $(basename "$out") USER@IP:
+
+  3) On the new hosting, once Himma is installed there:
+       himma import ~/$(basename "$out")
+
+  The file holds everyone's data: delete it from the computer when the move is done.
+EOF
+    ;;
+  import)
+    # The site made by himma export on another hosting, here: its data replaces this site's data
+    file="${2:-}"
+    if [ -z "$file" ] || [ ! -f "$file" ]; then die "Give the file made by himma export: himma import ~/himma-export-....tar.gz"; fi
+    if [ ! -f "$APP/.env" ] || [ ! -f "$APP/vendor/autoload.php" ]; then
+      die "Install Himma here first (bash ~/himma/deploy/shared/install.sh), then import."
+    fi
+    stage="$(mktemp -d)"
+    trap 'rm -rf "$stage"' EXIT
+    tar -xzf "$file" -C "$stage"
+    [ -f "$stage/himma-export/data.json.gz" ] || die "$file was not made by himma export."
+
+    warn "Everything on $(env_value APP_URL) is replaced by the site in $(basename "$file")."
+    warn "(The data here now is saved first, in storage/app/backups.)"
+    if [ "${IMPORT:-}" != yes ]; then
+      has_tty || die "No terminal to ask: run it as IMPORT=yes himma import $file"
+      answer=""
+      ask answer "Type yes to go on"
+      [ "$answer" = yes ] || die "Stopped; nothing was changed."
+    fi
+
+    # visitors see "back in a minute" until it is done
+    artisan down --retry=30 >/dev/null 2>&1 || true
+    trap 'artisan up >/dev/null 2>&1 || true; rm -rf "$stage"' EXIT
+
+    say "The data"
+    artisan app:restore "$stage/himma-export/data.json.gz" --force
+
+    say "The photos, receipts and exercise pictures"
+    for f in storage/app public/uploads; do
+      if [ -d "$stage/$f" ]; then mkdir -p "$APP/$f" && cp -a "$stage/$f/." "$APP/$f/"; fi
+    done
+
+    say "The app key and the admin account"
+    while IFS= read -r line; do
+      if [[ "$line" =~ $MOVED_SETTINGS ]]; then set_env_line "${line%%=*}" "$line"; fi
+    done < "$stage/himma-export/settings"
+    artisan optimize:clear >/dev/null
+    artisan config:cache >/dev/null
+    artisan route:cache >/dev/null
+    artisan view:cache >/dev/null
+
+    say "Moved: $(env_value APP_URL) now holds the site"
+    echo "  Log in with the admin email and password of the old site ($(env_value ADMIN_EMAIL))."
+    ;;
+  domain)
+    # Himma answers on another domain of this hosting (a website added for it in hPanel)
+    new="$(normalize_domain "${2:-}")"
+    valid_domain "$new" || die "Give the domain: himma domain example.com"
+    [ -d "$HOME/domains/$new" ] || die "This hosting has no website $new yet: add it in hPanel (Websites -> Add website), then run this again."
+    if holds_site "$(site_dir "$new")" && [ "${REPLACE_SITE:-}" != yes ]; then
+      die "$(site_dir "$new") holds another website; nothing was changed. To replace it with Himma anyway: REPLACE_SITE=yes himma domain $new"
+    fi
+    set_env_line APP_URL "APP_URL=https://$new"
+    # links the domain's folder to Himma and builds the settings again
+    REPLACE_SITE="${REPLACE_SITE:-}" bash "$APP/deploy/shared/install.sh"
     ;;
   logs)
     if [ -f "$APP/storage/logs/laravel.log" ]; then tail -n 60 "$APP/storage/logs/laravel.log"; else echo "No errors logged."; fi
@@ -38,11 +132,14 @@ case "${1:-help}" in
     ;;
   *)
     cat <<'EOF'
-himma update    get the newest version from GitHub (settings and data are kept)
-himma backup    make a backup now and show how to download it
-himma logs      the latest errors, if any
-himma status    is the site answering, which tasks run when
-himma artisan   run a Laravel command, e.g. himma artisan about
+himma update          get the newest version from GitHub (settings and data are kept)
+himma backup          make a backup now and show how to download it
+himma export          the whole site in one file, to move it to another hosting
+himma import <file>   put the site from that file here (replaces this site's data)
+himma domain <name>   Himma answers on another domain of this hosting
+himma logs            the latest errors, if any
+himma status          is the site answering, which tasks run when
+himma artisan         run a Laravel command, e.g. himma artisan about
 EOF
     ;;
 esac
