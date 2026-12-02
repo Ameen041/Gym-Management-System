@@ -195,3 +195,52 @@ jobs:
           PHP_INI_SCAN_DIR=":$HOME/hostinger-ini" bash deploy/shared/install.sh
           if command -v crontab >/dev/null; then test "$(crontab -l | grep -c 'artisan schedule:run')" = 1; fi
           test ! -f storage/framework/down
+
+      # A hosting can hold several websites: the install never takes the place of another one without a yes
+      - name: Another website on the hosting is left alone
+        run: |
+          mkdir -p ~/domains/other.test/public_html/wp-content
+          echo '<?php // another website' > ~/domains/other.test/public_html/index.php
+          echo '<?php // its settings' > ~/domains/other.test/public_html/wp-config.php
+          git clone -q "$GITHUB_WORKSPACE" ~/himma2
+          if PHP_INI_SCAN_DIR=":$HOME/hostinger-ini" DOMAIN=other.test DB_HOST=127.0.0.1 DB_PORT=3306 DB_DATABASE=himma \
+               DB_USERNAME=root DB_PASSWORD=root ADMIN_EMAIL=boss@example.com ADMIN_PASSWORD='Test-pa$$word2' \
+               bash ~/himma2/deploy/shared/install.sh; then exit 1; fi
+          test ! -f ~/himma2/.env
+          test ! -L ~/domains/other.test/public_html && test -f ~/domains/other.test/public_html/wp-config.php
+          if PHP_INI_SCAN_DIR=":$HOME/hostinger-ini" bash deploy/shared/himma domain other.test; then exit 1; fi
+          grep -qx 'APP_URL=https://himma.test' .env
+
+      # Moving to another hosting: himma export here, a new install there (its own database), himma import
+      - name: The site moves to another hosting with its data, files and key
+        run: |
+          mkdir -p storage/app/body_photos public/uploads/exercises/pictures
+          echo photo > storage/app/body_photos/b1.jpg
+          echo picture > public/uploads/exercises/pictures/1-1-test.webp
+          PHP_INI_SCAN_DIR=":$HOME/hostinger-ini" bash deploy/shared/himma export
+          file="$(ls ~/himma-export-*.tar.gz)"
+          test "$(stat -c %a "$file")" = 600
+          php -r '(new PDO("mysql:host=127.0.0.1;port=3306", "root", "root"))->exec("create database himma2");'
+          mkdir -p ~/domains/new.test/public_html
+          echo placeholder > ~/domains/new.test/public_html/default.php
+          PHP_INI_SCAN_DIR=":$HOME/hostinger-ini" DOMAIN=new.test DB_HOST=127.0.0.1 DB_PORT=3306 DB_DATABASE=himma2 \
+            DB_USERNAME=root DB_PASSWORD=root ADMIN_EMAIL=boss@example.com ADMIN_PASSWORD='Test-pa$$word2' \
+            bash ~/himma2/deploy/shared/install.sh
+          test "$(readlink -f ~/domains/new.test/public_html)" = "$HOME/himma2/public"
+          PHP_INI_SCAN_DIR=":$HOME/hostinger-ini" IMPORT=yes bash ~/himma2/deploy/shared/himma import "$file"
+          test "$(cat ~/himma2/storage/app/body_photos/b1.jpg)" = photo
+          test -f ~/himma2/public/uploads/exercises/pictures/1-1-test.webp
+          test "$(grep '^APP_KEY=' ~/himma2/.env)" = "$(grep '^APP_KEY=' .env)"
+          grep -qx "ADMIN_EMAIL='admin@example.com'" ~/himma2/.env
+          grep -qx "DB_DATABASE='himma2'" ~/himma2/.env
+          # an update there keeps the one admin of the old site
+          PHP_INI_SCAN_DIR=":$HOME/hostinger-ini" bash ~/himma2/deploy/shared/install.sh
+          test "$(php -r '$p = new PDO("mysql:host=127.0.0.1;port=3306;dbname=himma2", "root", "root");
+            echo $p->query("select group_concat(email) from users where role = \"admin\"")->fetchColumn();')" = admin@example.com
+          # the old admin password works there
+          (cd ~/domains/new.test/public_html && php -S 127.0.0.1:8001 "$HOME/himma2/vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php" >/dev/null 2>&1 &)
+          sleep 2
+          token="$(curl -s -c jar2 -b jar2 http://localhost:8001/ | grep -oE 'name="_token" value="[^"]+"' | head -1 | sed 's/.*value="//; s/"$//')"
+          curl -s -c jar2 -b jar2 -o /dev/null --data-urlencode "_token=$token" --data-urlencode email=admin@example.com \
+            --data-urlencode 'password=Test-pa$$word1' http://localhost:8001/login
+          test "$(curl -s -b jar2 -o /dev/null -w '%{http_code}' http://localhost:8001/admin/system)" = 200

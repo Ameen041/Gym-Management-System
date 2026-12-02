@@ -13,21 +13,6 @@ set -euo pipefail
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 
 ENV_FILE="$APP/.env"
-# Hostinger's shell has no /dev/fd and maybe no /dev/tty: questions use the terminal itself then
-tty_ok() { { : </dev/tty; } 2>/dev/null; }
-has_tty() { tty_ok || [ -t 0 ]; }
-
-# Ask on the terminal unless the answer was given as a variable
-ask() {
-  local var="$1" prompt="$2" default="${3:-}" secret="${4:-}" reply=""
-  local opts=(-p "$prompt${default:+ [$default]}: ")
-  if [ -n "${!var:-}" ]; then return; fi
-  has_tty || die "No terminal to ask \"$prompt\": give $var=... before the command."
-  [ -n "$secret" ] && opts=(-s -p "$prompt: ")
-  if tty_ok; then read -r "${opts[@]}" reply </dev/tty; else read -r "${opts[@]}" reply; fi
-  if [ -n "$secret" ]; then echo >&2; fi
-  printf -v "$var" '%s' "${reply:-$default}"
-}
 
 # the PHP code reads the details from variables, so no password ends up in a command line
 # shellcheck disable=SC2016
@@ -43,14 +28,26 @@ say "PHP: $PHP ($("$PHP" -r 'echo PHP_VERSION;'))"
 if [ ! -f "$ENV_FILE" ]; then
   say "A few questions (Enter keeps the value in brackets)"
 
-  domains=()
+  # the hosting may hold other websites: only a free one (just added in hPanel) is offered
+  free=()
   for d in "$HOME"/domains/*/; do
-    if [ -d "$d" ]; then domains+=("$(basename "$d")"); fi
+    if [ -d "$d" ] && ! holds_site "${d}public_html"; then free+=("$(basename "$d")"); fi
   done
-  ask DOMAIN "Domain of the site, without www" "$([ "${#domains[@]}" -eq 1 ] && echo "${domains[0]}")"
-  DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN#www.}"; DOMAIN="${DOMAIN%%/*}"
-  DOMAIN="$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]')"
-  [[ "$DOMAIN" =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]] || die "\"$DOMAIN\" doesn't look like a domain."
+  given="${DOMAIN:-}"
+  while :; do
+    ask DOMAIN "Domain of the site, without www" "$([ "${#free[@]}" -eq 1 ] && echo "${free[0]}")"
+    DOMAIN="$(normalize_domain "$DOMAIN")"
+    valid_domain "$DOMAIN" || die "\"$DOMAIN\" doesn't look like a domain."
+    if ! holds_site "$(site_dir "$DOMAIN")" || [ "${REPLACE_SITE:-}" = yes ]; then break; fi
+    # another website lives there: Himma takes its place only with a clear yes
+    warn "$(site_dir "$DOMAIN") already holds a website: $(find "$(site_dir "$DOMAIN")" -mindepth 1 -maxdepth 1 -printf '%f ' | cut -c1-100)"
+    warn "For Himma, add a new website in hPanel (Websites -> Add website) and give its domain here."
+    [ -z "$given" ] || die "Stopped; nothing was changed. To replace that website anyway, add REPLACE_SITE=yes."
+    again=""
+    ask again "Type $DOMAIN again to replace that website with Himma, or press Enter to give another domain"
+    if [ "$again" = "$DOMAIN" ]; then REPLACE_SITE=yes; break; fi
+    DOMAIN=""
+  done
 
   echo
   echo "The database you created in hPanel -> Databases (names start with ${USER:-your user}_):"
@@ -136,6 +133,12 @@ else
   say "Using the settings in $ENV_FILE"
 fi
 DOMAIN="$(sed -n 's|^APP_URL=https://||p' "$ENV_FILE")"
+web="$(site_dir "$DOMAIN")"
+# another website lives in the folder of this domain (the address in .env was changed by hand, say): stop
+# before anything changes, unless replacing it was asked for
+if [ "$(readlink -f "$web" 2>/dev/null)" != "$(readlink -f "$APP/public")" ] && holds_site "$web" && [ "${REPLACE_SITE:-}" != yes ]; then
+  die "$web holds another website; nothing was changed. Give Himma its own website: himma domain <its domain>."
+fi
 
 # ---- 2) PHP packages ----------------------------------------------------------
 composer_phar() {
@@ -180,8 +183,7 @@ artisan route:cache
 artisan view:cache
 
 # ---- 4) The domain shows the app ------------------------------------------------
-web="$HOME/domains/$DOMAIN/public_html"
-if [ "$(readlink -f "$web" 2>/dev/null)" != "$APP/public" ]; then
+if [ "$(readlink -f "$web" 2>/dev/null)" != "$(readlink -f "$APP/public")" ]; then
   if [ -e "$web" ] && [ ! -L "$web" ]; then
     keep="$web.before-himma"
     [ -e "$keep" ] && keep="$keep-$(date +%Y%m%d%H%M%S)"
